@@ -3,7 +3,7 @@
 // The plugin file imports only the three specifiers the desktop loader resolves.
 // Node cannot resolve them, so the loader below swaps each import line for a
 // test double read from globalThis, then imports the result as a data: module.
-import { test, beforeEach } from 'node:test'
+import { test, beforeEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
@@ -71,6 +71,7 @@ function mountMenu({ type, props }) {
 }
 
 const at = iso => Date.parse(iso)
+const now = at('2026-12-14T20:00:00Z') // 3:00 PM in New York
 
 // The Claude provider row as the gateway reports it (field names from ProviderUsage / ProviderUsageWindow).
 const claudeRow = (session = 32, week = 10, extra = {}) => ({
@@ -87,7 +88,34 @@ const claudeRow = (session = 32, week = 10, extra = {}) => ({
   ...extra
 })
 
+// The same row with the `usage` key left out, as the gateway sends it on a cold or stale cache.
+const coldRow = (extra = {}) => {
+  const { usage, ...row } = claudeRow()
+  return { ...row, ...extra }
+}
+
+const codexRow = { slug: 'openai-codex', name: 'OpenAI Codex' }
+
+// Registers the plugin and gives it one good read.
+async function afterGoodRead(...rows) {
+  const ctx = fakeCtx()
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: rows }
+  plugin.register(ctx)
+  await ctx.tick()
+  assert.equal(ctx.live()[0].data.detail, '[███░░░░░░░] 32%')
+  return ctx
+}
+
+// Sends the next gateway answer and returns the item data the user then sees.
+async function answer(ctx, ...rows) {
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: rows }
+  await ctx.tick()
+  return ctx.live()[0].data
+}
+
 beforeEach(() => {
+  mock.timers.reset()
+  mock.timers.enable({ apis: ['Date'], now })
   sdk.calls = []
   sdk.reply = null
 })
@@ -197,7 +225,7 @@ test('loading while the gateway fills its usage cache', async () => {
 
 // Oracle: the gateway's _apply_usage omits the `usage` key on a cold or stale (>15 min) snapshot.
 test('cold usage cache with no usage key keeps last good', async () => {
-  const cold = { provider: 'claude-subscription-directsdk', providers: [(({ usage, ...row }) => row)(claudeRow())] }
+  const cold = { provider: 'claude-subscription-directsdk', providers: [coldRow()] }
   assert.equal('usage' in cold.providers[0], false)
 
   sdk.reply = cold
@@ -220,6 +248,60 @@ test('cold usage cache with no usage key keeps last good', async () => {
   sdk.reply = { providers: [{ slug: 'nousresearch', name: 'Nous' }] }
   await ctx.tick()
   assert.equal(ctx.live()[0].data.detail, '—')
+})
+
+test('cold provider keeps last good next to an on-demand provider', async () => {
+  const ctx = await afterGoodRead(claudeRow(32))
+  const data = await answer(ctx, coldRow(), { ...codexRow, usage: { on_demand: true } })
+  assert.equal(data.label, 'Claude')
+  assert.equal(data.detail, '[███░░░░░░░] 32%')
+})
+
+test('removed provider goes while a pooled provider never reports', async () => {
+  const ctx = await afterGoodRead(claudeRow(32))
+  const pooled = { ...codexRow, usage: { windows: [], accounts: [{ state: 'unknown', windows: [] }] } }
+  const data = await answer(ctx, pooled)
+  assert.equal(data.label, 'Usage')
+  assert.equal(data.detail, '…')
+})
+
+test('only the providers still listed keep their windows', async () => {
+  const codex = { ...codexRow, usage: { windows: [{ label: 'Session', used_percent: 50 }] } }
+  const ctx = await afterGoodRead(claudeRow(32), codex)
+  const data = await answer(ctx, codexRow)
+  assert.equal(data.label, 'OpenAI Codex')
+  assert.equal(data.detail, '[█████░░░░░] 50%')
+  // Claude listed again but still cold: its old number does not come back.
+  assert.equal((await answer(ctx, coldRow(), codexRow)).label, 'OpenAI Codex')
+})
+
+// Oracle: the gateway withholds numbers with `unavailable` after a failed refresh, and sends
+// `plan_usage` without `usage` when a plan allowance is full or paused.
+for (const [name, row] of [
+  ['unavailable usage', claudeRow(32, 10, { usage: { unavailable: true } })],
+  ['plan_usage without usage', coldRow({ plan_usage: { paused: true } })],
+  ['a signed-out row', coldRow({ authenticated: false })]
+]) {
+  test(`${name} drops last good`, async () => {
+    const ctx = await afterGoodRead(claudeRow(32))
+    const data = await answer(ctx, row)
+    assert.equal(data.label, 'Usage')
+    assert.equal(data.detail, '—')
+    assert.equal((await answer(ctx, coldRow())).detail, '—')
+    sdk.reply = () => Promise.reject(new Error('gateway down'))
+    await ctx.tick()
+    assert.equal(ctx.live()[0].data.detail, '—')
+  })
+}
+
+test('kept window goes at its reset time', async () => {
+  const ctx = await afterGoodRead(claudeRow(32, 10))
+  mock.timers.setTime(at('2026-12-14T22:49:59Z'))
+  assert.equal((await answer(ctx, coldRow())).detail, '[███░░░░░░░] 32%')
+  mock.timers.setTime(at('2026-12-14T22:50:00Z'))
+  assert.equal((await answer(ctx, coldRow())).detail, '[█░░░░░░░░░] 10%')
+  mock.timers.setTime(at('2026-12-18T15:00:00Z'))
+  assert.equal((await answer(ctx, coldRow())).detail, '—')
 })
 
 test('on_demand without windows', async () => {
@@ -304,7 +386,6 @@ test('left mode text', () => {
   assert.equal(barText({ usedPercent: 100 }, 'left'), '[░░░░░░░░░░] 0% left')
 })
 
-const now = at('2026-12-14T20:00:00Z') // 3:00 PM in New York
 const claudeWindows = () => normalizeUsage({ providers: [claudeRow()] }).providers[0].windows
 
 test('tooltip text used mode', () => {

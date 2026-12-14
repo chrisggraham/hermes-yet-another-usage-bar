@@ -274,13 +274,20 @@ export function itemView(usage, settings, currentProvider, now) {
 }
 
 // The gateway leaves `usage` out of a row while its usage cache is cold or stale, so an
-// answer with no windows replaces the last good data only once that provider is gone.
-function stillListed(result, good) {
-  const slugs = new Set(good.providers.map(p => p.slug))
+// answer with no windows keeps the last good ones. They go once they reset, or once their
+// provider is gone, signed out, or has its usage withheld (`unavailable`, or a bare `plan_usage`).
+function keepCurrent(good, result, now) {
+  const rows = list(isObject(result) ? result.providers : null).filter(isObject)
+  const isWithheld = row => row.usage?.unavailable === true || (row.plan_usage && !row.usage)
+  const kept = rows.filter(row => row.authenticated !== false && !isWithheld(row))
+  const slugs = new Set(kept.map(row => String(row.slug ?? '')))
 
-  return list(isObject(result) ? result.providers : null).some(
-    row => isObject(row) && slugs.has(String(row.slug ?? '')) && row.authenticated !== false
-  )
+  const providers = good.providers
+    .filter(p => slugs.has(p.slug))
+    .map(p => ({ ...p, windows: p.windows.filter(w => w.resetsAt === null || w.resetsAt > now) }))
+    .filter(p => p.windows.length)
+
+  return providers.length ? { providers, status: 'ok' } : null
 }
 
 function readModelOptions() {
@@ -373,12 +380,11 @@ export default {
 
         if (next.status === 'ok') {
           lastGood = next
-          usage = next
-        } else {
-          const keep =
-            lastGood && (next.status === 'loading' || (next.status === 'empty' && stillListed(result, lastGood)))
-          usage = keep ? lastGood : next
+        } else if (lastGood) {
+          lastGood = keepCurrent(lastGood, result, Date.now())
         }
+
+        usage = lastGood ?? next
       } catch {
         usage = lastGood ?? { providers: [], status: 'empty' }
       }
