@@ -115,6 +115,12 @@ test('non-claude providers keep their name', () => {
   assert.equal(out.providers[0].windows[0].resetsAt, null)
 })
 
+// Oracle: Nous gauge labels in agent/usage_gauges.py ("This week").
+test('this week maps to weekly', () => {
+  const row = { slug: 'nous', name: 'Nous', usage: { windows: [{ label: 'This week', used_percent: 4 }] } }
+  assert.equal(normalizeUsage({ providers: [row] }).providers[0].windows[0].shortName, 'Weekly')
+})
+
 test('reads pooled accounts', () => {
   const pooled = {
     slug: 'claude-oauth', name: 'Claude OAuth', authenticated: true,
@@ -187,6 +193,33 @@ test('loading while the gateway fills its usage cache', async () => {
   const [item] = ctx.live()
   assert.equal(item.data.label, 'Usage')
   assert.match(item.data.title, /loading/i)
+})
+
+// Oracle: the gateway's _apply_usage omits the `usage` key on a cold or stale (>15 min) snapshot.
+test('cold usage cache with no usage key keeps last good', async () => {
+  const cold = { provider: 'claude-subscription-directsdk', providers: [(({ usage, ...row }) => row)(claudeRow())] }
+  assert.equal('usage' in cold.providers[0], false)
+
+  sdk.reply = cold
+  const first = fakeCtx()
+  plugin.register(first)
+  await first.tick()
+  assert.equal(first.live()[0].data.label, 'Usage')
+  assert.equal(first.live()[0].data.detail, '—')
+  assert.equal(first.live()[0].data.title, 'No usage reported yet')
+
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(32)] }
+  const ctx = fakeCtx()
+  plugin.register(ctx)
+  await ctx.tick()
+  sdk.reply = cold
+  await ctx.tick()
+  assert.equal(ctx.live()[0].data.detail, '[███░░░░░░░] 32%')
+
+  // Once that provider is no longer listed, the stale numbers go.
+  sdk.reply = { providers: [{ slug: 'nousresearch', name: 'Nous' }] }
+  await ctx.tick()
+  assert.equal(ctx.live()[0].data.detail, '—')
 })
 
 test('on_demand without windows', async () => {

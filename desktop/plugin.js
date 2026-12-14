@@ -80,7 +80,7 @@ function windowShortName(label) {
     return '5-hour'
   }
 
-  if (/^current week$/i.test(text)) {
+  if (/^(current|this) week$/i.test(text)) {
     return 'Weekly'
   }
 
@@ -270,7 +270,17 @@ export function itemView(usage, settings, currentProvider, now) {
     return { label: 'Usage', detail: NO_DATA, title: ON_DEMAND_HINT }
   }
 
-  return { label: 'Usage', detail: NO_DATA, title: 'No provider reports usage' }
+  return { label: 'Usage', detail: NO_DATA, title: 'No usage reported yet' }
+}
+
+// The gateway leaves `usage` out of a row while its usage cache is cold or stale, so an
+// answer with no windows replaces the last good data only once that provider is gone.
+function stillListed(result, good) {
+  const slugs = new Set(good.providers.map(p => p.slug))
+
+  return list(isObject(result) ? result.providers : null).some(
+    row => isObject(row) && slugs.has(String(row.slug ?? '')) && row.authenticated !== false
+  )
 }
 
 function readModelOptions() {
@@ -365,7 +375,9 @@ export default {
           lastGood = next
           usage = next
         } else {
-          usage = next.status === 'loading' && lastGood ? lastGood : next
+          const keep =
+            lastGood && (next.status === 'loading' || (next.status === 'empty' && stillListed(result, lastGood)))
+          usage = keep ? lastGood : next
         }
       } catch {
         usage = lastGood ?? { providers: [], status: 'empty' }
