@@ -4,6 +4,7 @@
 //
 // Loaded uncompiled by the desktop app: no JSX, no relative imports.
 import { host, queryClient } from '@hermes/plugin-sdk'
+import { useEffect } from 'react'
 import { jsx } from 'react/jsx-runtime'
 
 const PLUGIN_ID = 'yet-another-usage-bar'
@@ -280,6 +281,19 @@ function readModelOptions() {
   })
 }
 
+function UsageMenu({ text, onOpenChange }) {
+  useEffect(() => {
+    onOpenChange(true)
+
+    return () => onOpenChange(false)
+  }, [onOpenChange])
+
+  return jsx('div', {
+    style: { padding: '8px 10px', fontSize: '12px', color: 'var(--ui-text-secondary)' },
+    children: text
+  })
+}
+
 export default {
   id: PLUGIN_ID,
   name: 'Yet Another Usage Bar',
@@ -292,6 +306,14 @@ export default {
     let shownKey = null
     let disposeItem = null
     let disposed = false
+
+    const setMenuOpen = open => {
+      menuOpen = open
+
+      if (!open && pending) {
+        show()
+      }
+    }
 
     const show = () => {
       if (disposed) {
@@ -327,17 +349,8 @@ export default {
           title: view.title,
           menuAlign: 'end',
           toggleLabel: 'Subscription usage',
-          menuContent: jsx('div', {
-            style: { padding: '8px 10px', fontSize: '12px', color: 'var(--ui-text-secondary)' },
-            children: view.title
-          }),
-          onMenuOpenChange: open => {
-            menuOpen = open
-
-            if (!open && pending) {
-              show()
-            }
-          }
+          menuContent: jsx(UsageMenu, { text: view.title, onOpenChange: setMenuOpen }),
+          onMenuOpenChange: setMenuOpen
         }
       })
     }

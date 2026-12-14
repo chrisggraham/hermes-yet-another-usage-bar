@@ -12,6 +12,7 @@ process.env.TZ = 'America/New_York'
 const SOURCE = readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
 
 const sdk = { calls: [], reply: null }
+let effects = []
 globalThis.__yaubTest = {
   host: {
     request: (method, params) => {
@@ -20,12 +21,14 @@ globalThis.__yaubTest = {
     }
   },
   queryClient: { fetchQuery: ({ queryFn }) => queryFn() },
+  useEffect: effect => { effects.push(effect) },
   jsx: (type, props) => ({ type, props }),
   jsxs: (type, props) => ({ type, props })
 }
 
 const testable = SOURCE
   .replace(/^import \{([^}]*)\} from '@hermes\/plugin-sdk'$/m, 'const {$1} = globalThis.__yaubTest')
+  .replace(/^import \{([^}]*)\} from 'react'$/m, 'const {$1} = globalThis.__yaubTest')
   .replace(/^import \{([^}]*)\} from 'react\/jsx-runtime'$/m, 'const {$1} = globalThis.__yaubTest')
 const mod = await import('data:text/javascript,' + encodeURIComponent(testable))
 const { normalizeUsage, pickWindow, barText, tooltipText } = mod
@@ -57,6 +60,14 @@ function fakeCtx(stored = {}) {
     async tick() { for (const t of ctx.intervals.filter(t => !t.once)) t.fn(); await flush(); await flush() }
   }
   return ctx
+}
+
+// Renders the menu content and runs its effects as React does on mount. Returns the unmount.
+function mountMenu({ type, props }) {
+  effects = []
+  if (typeof type === 'function') type(props)
+  const cleanups = effects.map(effect => effect())
+  return () => { for (const cleanup of cleanups) cleanup?.() }
 }
 
 const at = iso => Date.parse(iso)
@@ -336,6 +347,33 @@ test('waits while menu is open', async () => {
   assert.equal(ctx.registered.length, before)
   ctx.live()[0].data.onMenuOpenChange(false)
   assert.equal(ctx.registered.length, before + 1)
+  assert.equal(ctx.live().length, 1)
+  assert.equal(ctx.live()[0].data.detail, '[███████░░░] 70%')
+})
+
+test('menu that unmounts without a close event does not freeze the text', async () => {
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(32)] }
+  const ctx = fakeCtx()
+  plugin.register(ctx)
+  await ctx.tick()
+
+  const open = () => {
+    const [item] = ctx.live()
+    item.data.onMenuOpenChange(true)
+    return mountMenu(item.data.menuContent)
+  }
+
+  const unmountBeforeRefresh = open()
+  unmountBeforeRefresh()
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(45)] }
+  await ctx.tick()
+  assert.equal(ctx.live()[0].data.detail, '[█████░░░░░] 45%')
+
+  const unmountAfterRefresh = open()
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(70)] }
+  await ctx.tick()
+  assert.equal(ctx.live()[0].data.detail, '[█████░░░░░] 45%')
+  unmountAfterRefresh()
   assert.equal(ctx.live().length, 1)
   assert.equal(ctx.live()[0].data.detail, '[███████░░░] 70%')
 })
