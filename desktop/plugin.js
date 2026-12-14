@@ -113,6 +113,8 @@ function toWindow(raw, provider, idPrefix, suffix) {
   }
 }
 
+const accountPrefix = (slug, account, index) => `${slug}:${String(account.id ?? index)}`
+
 /** Turn a `model.options` answer into providers with usage windows. Never throws. */
 export function normalizeUsage(result) {
   try {
@@ -142,7 +144,7 @@ export function normalizeUsage(result) {
         const name = typeof account.label === 'string' && account.label ? account.label : `Account ${index + 1}`
 
         for (const raw of list(account.windows)) {
-          const w = toWindow(raw, provider, `${slug}:${String(account.id ?? index)}`, name)
+          const w = toWindow(raw, provider, accountPrefix(slug, account, index), name)
           w && provider.windows.push(w)
         }
       })
@@ -273,18 +275,37 @@ export function itemView(usage, settings, currentProvider, now) {
   return { label: 'Usage', detail: NO_DATA, title: 'No usage reported yet' }
 }
 
-// The gateway leaves `usage` out of a row while its usage cache is cold or stale, so an
-// answer with no windows keeps the last good ones. They go once they reset, or once their
-// provider is gone, signed out, or has its usage withheld (`unavailable`, or a bare `plan_usage`).
+// Id prefixes of the windows a row may keep: the provider's own, or one for each pooled
+// account in state `unknown` (cold). Signed-out rows and usage the gateway withholds
+// (`unavailable`, or a bare `plan_usage`) keep none.
+function coldPrefixes(row) {
+  const isWithheld = row?.usage?.unavailable === true || (row?.plan_usage && !row.usage)
+
+  if (!isObject(row) || row.authenticated === false || isWithheld) {
+    return []
+  }
+
+  const slug = String(row.slug ?? '')
+  const accounts = row.usage?.accounts
+
+  if (!Array.isArray(accounts)) {
+    return [slug]
+  }
+
+  return accounts.flatMap((account, index) =>
+    isObject(account) && account.state === 'unknown' ? [accountPrefix(slug, account, index)] : []
+  )
+}
+
+// The gateway sends no windows while its usage cache is cold or stale, so such an answer
+// keeps the last good ones that have not reset and whose provider or account is still cold.
 function keepCurrent(good, result, now) {
-  const rows = list(isObject(result) ? result.providers : null).filter(isObject)
-  const isWithheld = row => row.usage?.unavailable === true || (row.plan_usage && !row.usage)
-  const kept = rows.filter(row => row.authenticated !== false && !isWithheld(row))
-  const slugs = new Set(kept.map(row => String(row.slug ?? '')))
+  const prefixes = list(isObject(result) ? result.providers : null).flatMap(coldPrefixes)
+  const isCold = w => prefixes.some(prefix => w.id === `${prefix}:${w.label}`)
+  const isRunning = w => w.resetsAt === null || w.resetsAt > now
 
   const providers = good.providers
-    .filter(p => slugs.has(p.slug))
-    .map(p => ({ ...p, windows: p.windows.filter(w => w.resetsAt === null || w.resetsAt > now) }))
+    .map(p => ({ ...p, windows: p.windows.filter(w => isCold(w) && isRunning(w)) }))
     .filter(p => p.windows.length)
 
   return providers.length ? { providers, status: 'ok' } : null

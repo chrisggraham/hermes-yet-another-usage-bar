@@ -294,6 +294,27 @@ for (const [name, row] of [
   })
 }
 
+// Oracle: account states in the gateway's _pool_usage_accounts. `unknown` is a stale snapshot,
+// `limited` a live cooldown, `unavailable` a dead login. A pool of one sends no `accounts`.
+const account = (label, state, used) => ({
+  id: `id-${label}`, label, state, windows: used === undefined ? [] : [{ label: 'Session', used_percent: used }]
+})
+const pool = (...accounts) => ({ ...codexRow, usage: { accounts } })
+
+for (const [name, row, detail] of [
+  ['unknown account keeps', pool(account('Work', 'unknown'), account('Home', 'unknown')), '[███░░░░░░░] 32%'],
+  ['unavailable account drops', pool(account('Work', 'unavailable'), account('Home', 'unknown')), '[██████░░░░] 60%'],
+  ['limited account drops', pool(account('Work', 'limited'), account('Home', 'unknown')), '[██████░░░░] 60%'],
+  ['unlisted account drops', pool(account('Home', 'unknown')), '[██████░░░░] 60%'],
+  ['pool with no cold account drops', pool(account('Work', 'unavailable'), account('Home', 'limited')), '…'],
+  ['pool reduced to one cold account drops', codexRow, '—']
+]) {
+  test(`${name} its last good windows`, async () => {
+    const ctx = await afterGoodRead(pool(account('Work', 'ready', 32), account('Home', 'ready', 60)))
+    assert.equal((await answer(ctx, row)).detail, detail)
+  })
+}
+
 test('kept window goes at its reset time', async () => {
   const ctx = await afterGoodRead(claudeRow(32, 10))
   mock.timers.setTime(at('2026-12-14T22:49:59Z'))
