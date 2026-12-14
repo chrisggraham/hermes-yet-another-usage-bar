@@ -291,8 +291,13 @@ export default {
     let pending = false
     let shownKey = null
     let disposeItem = null
+    let disposed = false
 
     const show = () => {
+      if (disposed) {
+        return
+      }
+
       const view = itemView(usage, readSettings(ctx.storage), currentProvider, Date.now())
       const key = `${view.label}\n${view.detail}\n${view.title}`
 
@@ -359,6 +364,9 @@ export default {
     show()
     refresh()
     ctx.setInterval(refresh, REFRESH_MS)
-    ctx.onDispose(() => disposeItem?.())
+    ctx.onDispose(() => {
+      disposed = true
+      disposeItem?.()
+    })
   }
 }

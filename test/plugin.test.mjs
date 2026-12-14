@@ -356,6 +356,18 @@ test('gateway error keeps last good', async () => {
   assert.equal(fresh.live()[0].data.detail, '—')
 })
 
+test('request that resolves after dispose registers nothing', async () => {
+  let resolveRequest
+  sdk.reply = () => new Promise(resolve => { resolveRequest = resolve })
+  const ctx = fakeCtx()
+  plugin.register(ctx)
+  assert.equal(ctx.live().length, 1)
+  for (const dispose of ctx.disposers) dispose()
+  resolveRequest({ provider: 'claude-subscription-directsdk', providers: [claudeRow()] })
+  await flush(); await flush()
+  assert.equal(ctx.live().length, 0)
+})
+
 test('demo flag shows the built-in payload without a gateway read', async () => {
   const ctx = fakeCtx({ demo: true })
   plugin.register(ctx)
