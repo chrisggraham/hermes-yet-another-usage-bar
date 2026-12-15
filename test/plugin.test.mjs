@@ -11,7 +11,7 @@ process.env.TZ = 'America/New_York'
 
 const SOURCE = readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
 
-const sdk = { calls: [], reply: null }
+const sdk = { calls: [], queries: [], reply: null }
 let effects = []
 globalThis.__yaubTest = {
   host: {
@@ -20,8 +20,12 @@ globalThis.__yaubTest = {
       return typeof sdk.reply === 'function' ? sdk.reply() : Promise.resolve(sdk.reply)
     }
   },
-  queryClient: { fetchQuery: ({ queryFn }) => queryFn() },
+  queryClient: { fetchQuery: options => { sdk.queries.push(options); return options.queryFn() } },
+  Codicon: 'Codicon',
+  DropdownMenuItem: 'DropdownMenuItem',
+  SegmentedControl: 'SegmentedControl',
   useEffect: effect => { effects.push(effect) },
+  useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
   jsx: (type, props) => ({ type, props }),
   jsxs: (type, props) => ({ type, props })
 }
@@ -31,7 +35,7 @@ const testable = SOURCE
   .replace(/^import \{([^}]*)\} from 'react'$/m, 'const {$1} = globalThis.__yaubTest')
   .replace(/^import \{([^}]*)\} from 'react\/jsx-runtime'$/m, 'const {$1} = globalThis.__yaubTest')
 const mod = await import('data:text/javascript,' + encodeURIComponent(testable))
-const { normalizeUsage, pickWindow, barText, tooltipText } = mod
+const { normalizeUsage, pickWindow, barText, tooltipText, panelModel } = mod
 const plugin = mod.default
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
@@ -43,24 +47,55 @@ function fakeCtx(stored = {}) {
     registered: [],
     intervals: [],
     disposers: [],
+    listeners: [],
     register(contribution) {
       const entry = { contribution, live: true }
       ctx.registered.push(entry)
       return () => { entry.live = false }
     },
-    setInterval(fn, ms) { ctx.intervals.push({ fn, ms }); return () => {} },
-    setTimeout(fn, ms) { ctx.intervals.push({ fn, ms, once: true }); return () => {} },
+    setInterval(fn, ms) { const t = { fn, ms, live: true }; ctx.intervals.push(t); return () => { t.live = false } },
+    setTimeout(fn, ms) { const t = { fn, ms, once: true, live: true }; ctx.intervals.push(t); return () => { t.live = false } },
     onDispose(fn) { ctx.disposers.push(fn) },
+    onEvent(type, fn) { ctx.listeners.push({ type, fn }); return () => {} },
+    emit(type) { for (const l of ctx.listeners) if (l.type === type) l.fn({ type }) },
     storage: {
       get: (key, fallback) => (store.has(key) ? store.get(key) : fallback),
       set: (key, value) => store.set(key, value),
       remove: key => store.delete(key)
     },
     live() { return ctx.registered.filter(e => e.live).map(e => e.contribution) },
-    async tick() { for (const t of ctx.intervals.filter(t => !t.once)) t.fn(); await flush(); await flush() }
+    // Fires every live repeating timer, or only those of `ms` when given.
+    async tick(ms) {
+      for (const t of ctx.intervals.filter(t => !t.once && t.live && (ms === undefined || t.ms === ms))) t.fn()
+      await flush(); await flush()
+    },
+    liveIntervals(ms) { return ctx.intervals.filter(t => !t.once && t.live && t.ms === ms) }
   }
   return ctx
 }
+
+// Moves the clock to the end of the start window (60 s from `now`) and lets the timers run.
+async function pastStart(ctx) {
+  mock.timers.setTime(now + 60_000)
+  await ctx.tick()
+}
+
+// Expands function components (hooks run as the doubles above) into plain element objects.
+function render(node) {
+  if (Array.isArray(node)) return node.map(render)
+  if (!node || typeof node !== 'object') return node
+  if (typeof node.type === 'function') return render(node.type(node.props))
+  return { type: node.type, props: { ...node.props, children: render(node.props?.children) } }
+}
+
+function* walk(node) {
+  if (Array.isArray(node)) { for (const n of node) yield* walk(n); return }
+  if (!node || typeof node !== 'object') return
+  yield node
+  yield* walk(node.props.children)
+}
+
+const textOf = node => [...walk(node)].flatMap(n => [n.props.children].flat().filter(c => typeof c === 'string')).join('|')
 
 // Renders the menu content and runs its effects as React does on mount. Returns the unmount.
 function mountMenu({ type, props }) {
@@ -117,6 +152,7 @@ beforeEach(() => {
   mock.timers.reset()
   mock.timers.enable({ apis: ['Date'], now })
   sdk.calls = []
+  sdk.queries = []
   sdk.reply = null
 })
 
@@ -206,6 +242,8 @@ test('empty payload', async () => {
   const ctx = fakeCtx()
   plugin.register(ctx)
   await ctx.tick()
+  assert.equal(ctx.live()[0].data.detail, '…')
+  await pastStart(ctx)
   const [item] = ctx.live()
   assert.equal(item.data.label, 'Usage')
   assert.equal(item.data.detail, '—')
@@ -232,6 +270,9 @@ test('cold usage cache with no usage key keeps last good', async () => {
   const first = fakeCtx()
   plugin.register(first)
   await first.tick()
+  assert.equal(first.live()[0].data.detail, '…')
+  await pastStart(first)
+  mock.timers.setTime(now)
   assert.equal(first.live()[0].data.label, 'Usage')
   assert.equal(first.live()[0].data.detail, '—')
   assert.equal(first.live()[0].data.title, 'No usage reported yet')
@@ -525,6 +566,8 @@ test('gateway error keeps last good', async () => {
   const fresh = fakeCtx()
   plugin.register(fresh)
   await fresh.tick()
+  assert.equal(fresh.live()[0].data.detail, '…')
+  await pastStart(fresh)
   assert.equal(fresh.live()[0].data.label, 'Usage')
   assert.equal(fresh.live()[0].data.detail, '—')
 })
@@ -548,6 +591,202 @@ test('demo flag shows the built-in payload without a gateway read', async () => 
   assert.equal(sdk.calls.length, 0)
   const [item] = ctx.live()
   assert.match(item.data.detail, /^\[[█░]{10}\] \d+%$/)
+})
+
+// ---------- popover panel ----------
+
+const codexWithUsage = { ...codexRow, usage: { windows: [{ label: 'Current session', used_percent: 50 }] } }
+
+// Registers with Claude and Codex windows, opens the menu and returns a way to read the panel.
+async function openPanel(stored = {}) {
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(32), codexWithUsage] }
+  const ctx = fakeCtx(stored)
+  plugin.register(ctx)
+  await ctx.tick()
+  const [item] = ctx.live()
+  item.data.onMenuOpenChange(true)
+  const unmount = mountMenu(item.data.menuContent)
+  return { ctx, item, unmount, panel: () => render(item.data.menuContent) }
+}
+
+test('panel model lists every provider and window', () => {
+  const providers = normalizeUsage({ providers: [claudeRow(32, 10), codexWithUsage] }).providers
+  const model = panelModel(providers, null, 'used', now)
+  assert.deepEqual(model.sections.map(s => s.shortName), ['Claude', 'OpenAI Codex'])
+  assert.deepEqual(model.sections[0].rows.map(r => r.label), ['5-hour', 'Weekly', 'Fable weekly'])
+  assert.deepEqual(model.sections[0].rows[0], {
+    id: providers[0].windows[0].id, label: '5-hour', barPercent: 32, percentText: '32% used', resetText: 'resets 5:50 PM'
+  })
+  assert.equal(model.sections[0].rows[1].resetText, 'resets Fri 10:00 AM')
+  assert.equal(model.sections[1].rows[0].resetText, '')
+  assert.deepEqual(model.settings.windows.map(w => w.label), [
+    'Most used', 'Claude 5-hour', 'Claude Weekly', 'Claude Fable weekly', 'OpenAI Codex 5-hour'
+  ])
+  assert.equal(model.settings.choice, providers[0].windows[0].id)
+  assert.equal(model.settings.mode, 'used')
+
+  const left = panelModel(providers, 'auto', 'left', now)
+  assert.equal(left.sections[0].rows[0].barPercent, 68)
+  assert.equal(left.sections[0].rows[0].percentText, '68% left')
+  assert.equal(left.settings.choice, 'auto')
+  assert.deepEqual(panelModel([], null, 'used', now).sections, [])
+})
+
+test('panel shows the R7 messages when there are no windows', async () => {
+  sdk.reply = { providers: [{ slug: 'claude-x', name: 'Claude X', usage: { on_demand: true, windows: [] } }] }
+  const ctx = fakeCtx()
+  plugin.register(ctx)
+  await ctx.tick()
+  assert.match(textOf(render(ctx.live()[0].data.menuContent)), /Open the model picker to load this provider's usage/)
+  sdk.reply = { providers: [{ slug: 'nousresearch', name: 'Nous' }] }
+  await ctx.tick()
+  await pastStart(ctx)
+  assert.match(textOf(render(ctx.live()[0].data.menuContent)), /No usage reported yet/)
+})
+
+test('toggle persists', async () => {
+  const { ctx, item, unmount, panel } = await openPanel()
+  const before = ctx.registered.length
+  const text = panel => textOf(panel)
+  assert.match(text(panel()), /Claude\|5-hour\|32% used · resets 5:50 PM/)
+  assert.match(text(panel()), /OpenAI Codex\|5-hour\|50% used/)
+
+  const toggle = [...walk(panel())].find(n => n.type === 'SegmentedControl')
+  assert.equal(toggle.props.value, 'used')
+  toggle.props.onChange('left')
+  assert.equal(ctx.storage.get('mode'), 'left')
+  assert.match(text(panel()), /68% left/)
+  assert.equal([...walk(panel())].find(n => n.type === 'SegmentedControl').props.value, 'left')
+
+  // Picking a window: the menu item prevents Radix's close, and the choice is saved.
+  const weekly = [...walk(panel())].find(n => n.type === 'DropdownMenuItem' && textOf(n) === 'Claude Weekly')
+  let prevented = false
+  weekly.props.onSelect({ preventDefault: () => { prevented = true } })
+  assert.equal(prevented, true)
+  assert.equal(ctx.storage.get('window'), normalizeUsage({ providers: [claudeRow()] }).providers[0].windows[1].id)
+  const checked = [...walk(panel())].filter(n => n.type === 'DropdownMenuItem')
+    .filter(n => [...walk(n)].some(c => c.type === 'Codicon' && c.props.className !== 'invisible'))
+  assert.deepEqual(checked.map(textOf), ['Claude Weekly'])
+
+  // The open popover never remounts; the bar follows as soon as it closes.
+  assert.equal(ctx.registered.length, before)
+  assert.equal(ctx.live()[0].data.detail, '[███░░░░░░░] 32%')
+  unmount()
+  item.data.onMenuOpenChange(false)
+  assert.equal(ctx.live().length, 1)
+  assert.equal(ctx.live()[0].data.detail, '[█████████░] 90% left')
+})
+
+test('panel classes have no scroll or height cap', async () => {
+  const { panel } = await openPanel()
+  const nodes = [...walk(panel())]
+  const root = nodes[0]
+  const rootClasses = root.props.className.split(/\s+/)
+  assert.ok(rootClasses.includes('w-max'))
+  assert.ok(rootClasses.includes('min-w-[18rem]'))
+  const barNodes = new Set(nodes.filter(n => n.props['data-slot'] === 'usage-bar').flatMap(n => [...walk(n)]))
+  assert.equal(barNodes.size, 2 * 4)
+  for (const node of nodes) {
+    for (const cls of String(node.props.className ?? '').split(/\s+/).filter(Boolean)) {
+      assert.doesNotMatch(cls, /^(max-h-|min-h-|overflow-|truncate$|w-\d|w-\[|max-w-)/, cls)
+      if (/^h-/.test(cls)) assert.ok(barNodes.has(node), `${cls} outside the bar`)
+    }
+    assert.equal(node.props.style?.height, undefined)
+    assert.equal(node.props.style?.maxHeight, undefined)
+    assert.equal(node.props.style?.overflow, undefined)
+  }
+  // Every text label keeps to one line.
+  for (const node of nodes.filter(n => n.type === 'span' || n.type === 'p')) {
+    if ([node.props.children].flat().some(c => typeof c === 'string')) {
+      assert.match(node.props.className, /whitespace-nowrap|flex/, textOf(node))
+    }
+  }
+})
+
+test('menuClassName matches context meter', async () => {
+  const { item } = await openPanel()
+  assert.equal(item.data.menuClassName, 'w-auto border-(--ui-stroke-secondary) p-0')
+})
+
+// ---------- start reads ----------
+
+const filling = () => ({ provider: 'claude-subscription-directsdk', providers: [{ ...claudeRow(), usage: { windows: [] } }] })
+
+test('reads at once on start', async () => {
+  sdk.reply = filling()
+  const ctx = fakeCtx()
+  plugin.register(ctx)
+  assert.equal(sdk.calls.length, 1, 'plugin load reads before any timer fires')
+  assert.equal(sdk.queries[0].staleTime, 0)
+  await flush(); await flush()
+
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(32)] }
+  await pastStart(ctx)
+  assert.equal(ctx.live()[0].data.detail, '[███░░░░░░░] 32%')
+  assert.equal(ctx.liveIntervals(5_000).length, 0)
+
+  // A gateway reconnect reads at once, fresh, without waiting for the 60 s tick.
+  const calls = sdk.calls.length
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(45)] }
+  ctx.emit('gateway.ready')
+  assert.equal(sdk.calls.length, calls + 1)
+  assert.equal(sdk.queries.at(-1).staleTime, 0)
+  await flush(); await flush()
+  assert.equal(ctx.live()[0].data.detail, '[█████░░░░░] 45%')
+  assert.equal(ctx.liveIntervals(60_000).length, 1)
+})
+
+test('retries quickly while windows are empty', async () => {
+  sdk.reply = filling()
+  const ctx = fakeCtx()
+  plugin.register(ctx)
+  await flush(); await flush()
+  assert.equal(ctx.liveIntervals(5_000).length, 1)
+  assert.equal(ctx.live()[0].data.detail, '…')
+
+  // Every 5 s: a fresh read; a cold answer, a missing usage key or an error all read as loading.
+  for (const reply of [filling(), { providers: [coldRow()] }, () => Promise.reject(new Error('gateway down'))]) {
+    const calls = sdk.calls.length
+    sdk.reply = reply
+    mock.timers.setTime(Date.now() + 5_000)
+    await ctx.tick(5_000)
+    assert.equal(sdk.calls.length, calls + 1)
+    assert.equal(sdk.queries.at(-1).staleTime, 0)
+    assert.equal(ctx.live()[0].data.detail, '…')
+  }
+
+  // Windows arrive: the bar fills and the loop stops; the 60 s tick stays, cached.
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow(32)] }
+  await ctx.tick(5_000)
+  assert.equal(ctx.live()[0].data.detail, '[███░░░░░░░] 32%')
+  assert.equal(ctx.liveIntervals(5_000).length, 0)
+  assert.equal(ctx.liveIntervals(60_000).length, 1)
+  await ctx.tick(60_000)
+  assert.equal(sdk.queries.at(-1).staleTime, 55_000)
+
+  // A reconnect restarts one loop; a second reconnect does not add another.
+  ctx.emit('gateway.ready')
+  sdk.reply = filling()
+  ctx.emit('gateway.ready')
+  assert.equal(ctx.liveIntervals(5_000).length, 1)
+
+  // No windows for 60 s: the loop stops and the bar shows the empty mark.
+  mock.timers.reset()
+  mock.timers.enable({ apis: ['Date'], now })
+  sdk.reply = filling()
+  const slow = fakeCtx()
+  plugin.register(slow)
+  await flush(); await flush()
+  sdk.reply = { providers: [coldRow()] }
+  mock.timers.setTime(now + 55_000)
+  await slow.tick(5_000)
+  assert.equal(slow.live()[0].data.detail, '…')
+  const calls = sdk.calls.length
+  mock.timers.setTime(now + 60_000)
+  await slow.tick(5_000)
+  assert.equal(sdk.calls.length, calls, 'no read once the start window is over')
+  assert.equal(slow.liveIntervals(5_000).length, 0)
+  assert.equal(slow.live()[0].data.detail, '—')
 })
 
 // ---------- surface ----------

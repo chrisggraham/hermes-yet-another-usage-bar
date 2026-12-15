@@ -3,12 +3,16 @@
 // answer, so it never sees a credential.
 //
 // Loaded uncompiled by the desktop app: no JSX, no relative imports.
-import { host, queryClient } from '@hermes/plugin-sdk'
-import { useEffect } from 'react'
-import { jsx } from 'react/jsx-runtime'
+import { Codicon, DropdownMenuItem, SegmentedControl, host, queryClient } from '@hermes/plugin-sdk'
+import { useEffect, useSyncExternalStore } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
 
 const PLUGIN_ID = 'yet-another-usage-bar'
 const REFRESH_MS = 60_000
+// After load or a gateway (re)connect the gateway's usage cache is still filling:
+// read fresh every START_RETRY_MS until windows appear or START_WINDOW_MS pass.
+const START_RETRY_MS = 5_000
+const START_WINDOW_MS = 60_000
 const BAR_CELLS = 10
 const DAY_MS = 24 * 60 * 60 * 1000
 const NO_DATA = '—'
@@ -222,16 +226,44 @@ function resetText(resetsAt, now) {
   return `resets ${day}${time}`.replace(/\s/g, ' ')
 }
 
+const percentText = (window, mode) => `${Math.round(shownPercent(window, mode))}% ${mode === 'left' ? 'left' : 'used'}`
+
 /** Hover text: `Claude · 5-hour window · 32% used · resets 5:50 PM`. */
 export function tooltipText(window, mode, now) {
-  const percent = Math.round(shownPercent(window, mode))
-  const parts = [window.providerName, `${window.shortName} window`, `${percent}% ${mode === 'left' ? 'left' : 'used'}`]
+  const parts = [window.providerName, `${window.shortName} window`, percentText(window, mode)]
 
   if (window.resetsAt !== null && window.resetsAt !== undefined) {
     parts.push(resetText(window.resetsAt, now))
   }
 
   return parts.join(' · ')
+}
+
+/** What the popover lists: one section per provider, then the settings it offers. */
+export function panelModel(providers, choice, mode, now = Date.now()) {
+  const ps = list(providers).filter(p => list(p?.windows).length)
+  const picked = pickWindow(ps, choice, null)
+
+  return {
+    sections: ps.map(p => ({
+      shortName: p.shortName,
+      rows: p.windows.map(w => ({
+        id: w.id,
+        label: w.shortName,
+        barPercent: shownPercent(w, mode),
+        percentText: percentText(w, mode),
+        resetText: w.resetsAt === null || w.resetsAt === undefined ? '' : resetText(w.resetsAt, now)
+      }))
+    })),
+    settings: {
+      windows: [
+        { id: 'auto', label: 'Most used' },
+        ...ps.flatMap(p => p.windows.map(w => ({ id: w.id, label: `${w.providerName} ${w.shortName}` })))
+      ],
+      choice: choice === 'auto' ? 'auto' : (picked?.id ?? null),
+      mode: mode === 'left' ? 'left' : 'used'
+    }
+  }
 }
 
 /** Saved settings, with anything unknown replaced by its default. */
@@ -311,24 +343,116 @@ function keepCurrent(good, result, now) {
   return providers.length ? { providers, status: 'ok' } : null
 }
 
-function readModelOptions() {
+// Start reads pass `fresh`: a cached answer there would be the same empty one.
+function readModelOptions(fresh) {
   return queryClient.fetchQuery({
     queryKey: [PLUGIN_ID, 'model.options'],
     queryFn: () => host.request('model.options', { explicit_only: true }),
-    staleTime: REFRESH_MS - 5_000
+    staleTime: fresh ? 0 : REFRESH_MS - 5_000
   })
 }
 
-function UsageMenu({ text, onOpenChange }) {
+// The popover copies the app's context panel. It sets no height, width cap or overflow of
+// its own, so it grows to fit and the host menu's height cap is the only scroll.
+const SMALL = 'text-[0.6875rem]'
+const MODES = [
+  { id: 'used', label: 'Used' },
+  { id: 'left', label: 'Left' }
+]
+
+function WindowRow({ row }) {
+  const amount = row.resetText ? `${row.percentText} · ${row.resetText}` : row.percentText
+
+  return jsxs('div', {
+    className: 'flex flex-col gap-1',
+    children: [
+      jsxs('p', {
+        className: `flex items-center justify-between gap-4 ${SMALL}`,
+        children: [
+          jsx('span', { className: 'whitespace-nowrap text-muted-foreground', children: row.label }),
+          jsx('span', { className: 'whitespace-nowrap tabular-nums text-foreground', children: amount })
+        ]
+      }),
+      jsx('div', {
+        className: 'flex h-1.5 rounded-full bg-(--ui-stroke-tertiary)',
+        'data-slot': 'usage-bar',
+        children: jsx('span', {
+          className: 'h-full rounded-full bg-muted-foreground',
+          style: { width: `${row.barPercent}%` }
+        })
+      })
+    ]
+  })
+}
+
+function Settings({ settings, onChoice, onMode }) {
+  const picker = settings.windows.length > 1 ? settings.windows : []
+
+  return jsxs('div', {
+    className: 'flex flex-col gap-1.5 border-t border-(--ui-stroke-tertiary) pt-2',
+    children: [
+      picker.length ? jsx('p', { className: `whitespace-nowrap ${SMALL} text-muted-foreground`, children: 'Status bar shows' }) : null,
+      ...picker.map(w =>
+        jsxs(
+          DropdownMenuItem,
+          {
+            className: 'whitespace-nowrap',
+            // Radix closes the menu on select unless it is prevented; picking keeps it open.
+            onSelect: event => {
+              event.preventDefault()
+              onChoice(w.id)
+            },
+            children: [
+              jsx(Codicon, { className: settings.choice === w.id ? '' : 'invisible', name: 'check', size: '0.75rem' }),
+              w.label
+            ]
+          },
+          w.id
+        )
+      ),
+      jsxs('div', {
+        className: 'flex items-center justify-between gap-2',
+        children: [
+          jsx('span', { className: `whitespace-nowrap ${SMALL} text-muted-foreground`, children: 'Percent' }),
+          jsx(SegmentedControl, { options: MODES, value: settings.mode, onChange: onMode })
+        ]
+      })
+    ]
+  })
+}
+
+function UsagePanel({ store, onOpenChange }) {
   useEffect(() => {
     onOpenChange(true)
 
     return () => onOpenChange(false)
   }, [onOpenChange])
 
-  return jsx('div', {
-    style: { padding: '8px 10px', fontSize: '12px', color: 'var(--ui-text-secondary)' },
-    children: text
+  const { usage, settings, message, now } = useSyncExternalStore(store.subscribe, store.get)
+  const model = panelModel(usage.status === 'ok' ? usage.providers : [], settings.choice, settings.mode, now)
+
+  const sections = model.sections.map(section =>
+    jsxs(
+      'section',
+      {
+        className: 'flex flex-col gap-2',
+        children: [
+          jsx('p', { className: 'whitespace-nowrap font-medium text-foreground', children: section.shortName }),
+          ...section.rows.map(row => jsx(WindowRow, { row }, row.id))
+        ]
+      },
+      section.shortName
+    )
+  )
+
+  return jsxs('div', {
+    className: 'flex w-max min-w-[18rem] flex-col gap-3 p-3 text-[0.75rem]',
+    'data-slot': 'usage-panel',
+    children: [
+      sections.length ? null : jsx('p', { className: `whitespace-nowrap ${SMALL} text-muted-foreground`, children: message }),
+      ...sections,
+      jsx(Settings, { settings: model.settings, onChoice: store.setChoice, onMode: store.setMode })
+    ]
   })
 }
 
@@ -344,6 +468,40 @@ export default {
     let shownKey = null
     let disposeItem = null
     let disposed = false
+    let startUntil = 0
+    let stopRetry = null
+    let snapshot = null
+    const listeners = new Set()
+
+    const inStart = () => Date.now() < startUntil
+
+    // In the start window an answer without windows, or an error, still reads as loading.
+    const effective = () =>
+      inStart() && !lastGood && usage.status !== 'ok' && usage.status !== 'on_demand'
+        ? { providers: [], status: 'loading' }
+        : usage
+
+    const saveSetting = (key, value) => {
+      try {
+        ctx.storage.set(key, value)
+      } catch {
+        // Not saved: the choice still applies until the next load.
+      }
+
+      show()
+    }
+
+    // The open popover reads from here, so it follows changes without a new item.
+    const store = {
+      subscribe: listener => {
+        listeners.add(listener)
+
+        return () => listeners.delete(listener)
+      },
+      get: () => snapshot,
+      setChoice: id => saveSetting('window', id),
+      setMode: mode => saveSetting('mode', mode === 'left' ? 'left' : 'used')
+    }
 
     const setMenuOpen = open => {
       menuOpen = open
@@ -358,7 +516,14 @@ export default {
         return
       }
 
-      const view = itemView(usage, readSettings(ctx.storage), currentProvider, Date.now())
+      const now = Date.now()
+      const settings = readSettings(ctx.storage)
+      const shown = effective()
+      const view = itemView(shown, settings, currentProvider, now)
+      const choice = settings.choice ?? pickWindow(shown.providers, null, currentProvider)?.id ?? null
+      snapshot = { usage: shown, settings: { ...settings, choice }, message: view.title, now }
+      listeners.forEach(listener => listener())
+
       const key = `${view.label}\n${view.detail}\n${view.title}`
 
       if (key === shownKey) {
@@ -387,20 +552,28 @@ export default {
           title: view.title,
           menuAlign: 'end',
           toggleLabel: 'Subscription usage',
-          menuContent: jsx(UsageMenu, { text: view.title, onOpenChange: setMenuOpen }),
+          menuClassName: 'w-auto border-(--ui-stroke-secondary) p-0',
+          menuContent: jsx(UsagePanel, { store, onOpenChange: setMenuOpen }),
           onMenuOpenChange: setMenuOpen
         }
       })
     }
 
-    const refresh = async () => {
+    const endStart = () => {
+      startUntil = 0
+      stopRetry?.()
+      stopRetry = null
+    }
+
+    const refresh = async fresh => {
       try {
-        const result = readSettings(ctx.storage).demo ? DEMO_PAYLOAD : await readModelOptions()
+        const result = readSettings(ctx.storage).demo ? DEMO_PAYLOAD : await readModelOptions(fresh)
         const next = normalizeUsage(result)
         currentProvider = isObject(result) && typeof result.provider === 'string' ? result.provider : null
 
         if (next.status === 'ok') {
           lastGood = next
+          endStart()
         } else if (lastGood) {
           lastGood = keepCurrent(lastGood, result, Date.now())
         }
@@ -413,11 +586,28 @@ export default {
       show()
     }
 
+    // One retry loop at a time: a reconnect during the window starts it over.
+    const start = () => {
+      endStart()
+      startUntil = Date.now() + START_WINDOW_MS
+      stopRetry = ctx.setInterval(() => {
+        if (inStart()) {
+          refresh(true)
+        } else {
+          endStart()
+          show()
+        }
+      }, START_RETRY_MS)
+      refresh(true)
+    }
+
     show()
-    refresh()
-    ctx.setInterval(refresh, REFRESH_MS)
+    start()
+    ctx.setInterval(() => refresh(false), REFRESH_MS)
+    ctx.onEvent?.('gateway.ready', start)
     ctx.onDispose(() => {
       disposed = true
+      endStart()
       disposeItem?.()
     })
   }
