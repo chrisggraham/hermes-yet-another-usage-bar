@@ -632,7 +632,7 @@ test('panel model lists every provider and window', () => {
   assert.deepEqual(panelModel([], null, 'used', now).sections, [])
 })
 
-test('panel shows the R7 messages when there are no windows', async () => {
+test('panel shows the status message when there are no windows', async () => {
   sdk.reply = { providers: [{ slug: 'claude-x', name: 'Claude X', usage: { on_demand: true, windows: [] } }] }
   const ctx = fakeCtx()
   plugin.register(ctx)
@@ -642,6 +642,18 @@ test('panel shows the R7 messages when there are no windows', async () => {
   await ctx.tick()
   await pastStart(ctx)
   assert.match(textOf(render(ctx.live()[0].data.menuContent)), /No usage reported yet/)
+})
+
+test('panel checks the window the bar shows when the saved window is gone', async () => {
+  sdk.reply = { provider: 'openai-codex', providers: [claudeRow(32), codexWithUsage] }
+  const ctx = fakeCtx({ window: 'gone:window' })
+  plugin.register(ctx)
+  await ctx.tick()
+  const [item] = ctx.live()
+  assert.equal(item.data.label, 'OpenAI Codex')
+  const checked = [...walk(render(item.data.menuContent))].filter(n => n.type === 'DropdownMenuItem')
+    .filter(n => [...walk(n)].some(c => c.type === 'Codicon' && c.props.className !== 'invisible'))
+  assert.deepEqual(checked.map(textOf), ['OpenAI Codex 5-hour'])
 })
 
 test('toggle persists', async () => {

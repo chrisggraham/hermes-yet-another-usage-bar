@@ -261,7 +261,7 @@ export function panelModel(providers, choice, mode, now = Date.now()) {
         ...ps.flatMap(p => p.windows.map(w => ({ id: w.id, label: `${w.providerName} ${w.shortName}` })))
       ],
       choice: choice === 'auto' ? 'auto' : (picked?.id ?? null),
-      mode: mode === 'left' ? 'left' : 'used'
+      mode
     }
   }
 }
@@ -520,7 +520,7 @@ export default {
       const settings = readSettings(ctx.storage)
       const shown = effective()
       const view = itemView(shown, settings, currentProvider, now)
-      const choice = settings.choice ?? pickWindow(shown.providers, null, currentProvider)?.id ?? null
+      const choice = settings.choice === 'auto' ? 'auto' : (pickWindow(shown.providers, settings.choice, currentProvider)?.id ?? null)
       snapshot = { usage: shown, settings: { ...settings, choice }, message: view.title, now }
       listeners.forEach(listener => listener())
 
