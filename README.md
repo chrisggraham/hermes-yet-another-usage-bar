@@ -1,3 +1,5 @@
+![Yet Another Usage Bar: matches the built-in context bar, used or left, settings in the popover](docs/images/banner.png)
+
 # Yet Another Usage Bar
 
 _Yes, another usage bar. We tried the others first. Honest._
