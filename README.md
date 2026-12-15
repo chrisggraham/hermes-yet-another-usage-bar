@@ -1,25 +1,35 @@
 # Yet Another Usage Bar
 
-A Hermes Desktop plugin that shows your subscription usage in the status bar, drawn like the built-in context meter.
+_Yes, another usage bar. We tried the others first. Honest._
 
-![The usage bar in the status bar: Claude at 32% used](docs/images/bar.png)
+![The status bar: the built-in context meter and Yet Another Usage Bar side by side](docs/images/bar.png)
+
+**Yet Another Usage Bar** looks like it shipped with Hermes. It's drawn to match the built-in context bar right next to it: same font, same `[███░░░░]` bar, same popover. So your status bar looks like one set, not a collection of plugins.
+
+Why another one? We tried the others. None of them did all of this:
+
+- Work with the [Claude subscription plugin](https://github.com/NousResearch/hermes-official-plugins/tree/main/claude-subscription-directsdk)
+- Show **used** or **left**, your choice
+- Fit in its popup with no weird scrolling
+- Match the context bar
+- Let you change settings right in the popover, no digging through plugin settings
+
+So we built yet another one. Sorry. You're welcome.
 
 ## What it shows
 
 - **The bar.** One usage window, for example `Claude [███░░░░░░░] 32%`. By default it is the first window of the provider you are using. You can pin another window, or let the bar follow the most used one.
 - **The tooltip.** Hover the bar to see the provider, the window, the percent and when the window resets.
 
-  ![The tooltip over the bar: provider, window, percent used and reset time](docs/images/tooltip.png)
+  ![The tooltip over the bar: Claude, 5-hour window, 28% used, resets 4:00 PM](docs/images/tooltip.png)
 
 - **The popover.** Click the bar to see every provider that reports usage, with one row per window: its bar, percent and reset time. The settings sit below the list.
 
-  ![The popover: three providers and their usage windows, with the settings below](docs/images/popover.png)
+  ![The popover: Claude's 5-hour, Weekly and Fable weekly windows, with the settings below](docs/images/popover.png)
 
 Usage comes from the Hermes gateway: the same numbers the model picker shows. A provider appears once the gateway reports usage for it. Some providers load usage only when you open the model picker; until then the bar's tooltip says so.
 
 The bar has no color, like the context meter. In the redesigned Hermes Desktop shell, status bar items sit in the rail's System popover instead of a bottom strip.
-
-The screenshots use the plugin's built-in demo data (see [Demo data](#demo-data)), not a real account.
 
 ## Install
 
