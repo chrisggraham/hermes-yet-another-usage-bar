@@ -1,5 +1,5 @@
 name: yet-another-usage-bar
-version: "0.1.2"
+version: "0.1.3"
 description: "Subscription usage meter for the Hermes Desktop status bar, drawn like the context meter. Reads only the gateway model.options answer; no network calls and no credentials of its own."
 author: Chris Graham
 license: MIT

@@ -217,30 +217,69 @@ export function barText(window, mode) {
   return `[${cells(percent)}] ${Math.round(percent)}%${mode === 'left' ? ' left' : ''}`
 }
 
-function resetText(resetsAt, now) {
+function clockText(resetsAt, now) {
   const when = new Date(resetsAt)
   const time = when.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
   const day = resetsAt - now > DAY_MS ? `${when.toLocaleDateString('en-US', { weekday: 'short' })} ` : ''
 
   // Recent ICU puts a narrow no-break space before AM/PM; keep plain spaces.
-  return `resets ${day}${time}`.replace(/\s/g, ' ')
+  return `${day}${time}`.replace(/\s/g, ' ')
+}
+
+// `in 45 min`, `in 2 hr 10 min`, or whole days past a day out, like the clock's weekday.
+function relativeText(resetsAt, now) {
+  const ms = resetsAt - now
+
+  if (ms > DAY_MS) {
+    const days = Math.round(ms / DAY_MS)
+
+    return `in ${days} ${days === 1 ? 'day' : 'days'}`
+  }
+
+  const totalMinutes = Math.floor(ms / 60_000)
+
+  if (totalMinutes < 1) {
+    return 'in <1 min'
+  }
+
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+
+  if (!hours) {
+    return `in ${minutes} min`
+  }
+
+  return minutes ? `in ${hours} hr ${minutes} min` : `in ${hours} hr`
+}
+
+/** Reset text in the chosen form: `resets 2:30 PM`, `resets in 30 min`, or both. */
+export function resetText(resetsAt, now, reset) {
+  if (reset === 'time') {
+    return `resets ${clockText(resetsAt, now)}`
+  }
+
+  if (reset === 'relative') {
+    return `resets ${relativeText(resetsAt, now)}`
+  }
+
+  return `resets ${clockText(resetsAt, now)} (${relativeText(resetsAt, now)})`
 }
 
 const percentText = (window, mode) => `${Math.round(shownPercent(window, mode))}% ${mode === 'left' ? 'left' : 'used'}`
 
-/** Hover text: `Claude · 5-hour window · 32% used · resets 5:50 PM`. */
-export function tooltipText(window, mode, now) {
+/** Hover text: `Claude · 5-hour window · 32% used · resets 5:50 PM (in 2 hr 50 min)`. */
+export function tooltipText(window, mode, now, reset = 'both') {
   const parts = [window.providerName, `${window.shortName} window`, percentText(window, mode)]
 
   if (window.resetsAt !== null && window.resetsAt !== undefined) {
-    parts.push(resetText(window.resetsAt, now))
+    parts.push(resetText(window.resetsAt, now, reset))
   }
 
   return parts.join(' · ')
 }
 
 /** What the popover lists: one section per provider, then the settings it offers. */
-export function panelModel(providers, choice, mode, now = Date.now()) {
+export function panelModel(providers, choice, mode, now = Date.now(), reset = 'both') {
   const ps = list(providers).filter(p => list(p?.windows).length)
   const picked = pickWindow(ps, choice, null)
 
@@ -252,7 +291,7 @@ export function panelModel(providers, choice, mode, now = Date.now()) {
         label: w.shortName,
         barPercent: shownPercent(w, mode),
         percentText: percentText(w, mode),
-        resetText: w.resetsAt === null || w.resetsAt === undefined ? '' : resetText(w.resetsAt, now)
+        resetText: w.resetsAt === null || w.resetsAt === undefined ? '' : resetText(w.resetsAt, now, reset)
       }))
     })),
     settings: {
@@ -261,7 +300,8 @@ export function panelModel(providers, choice, mode, now = Date.now()) {
         ...ps.flatMap(p => p.windows.map(w => ({ id: w.id, label: `${w.providerName} ${w.shortName}` })))
       ],
       choice: choice === 'auto' ? 'auto' : (picked?.id ?? null),
-      mode
+      mode,
+      reset
     }
   }
 }
@@ -278,10 +318,12 @@ export function readSettings(storage) {
 
   const choice = get('window', null)
   const mode = get('mode', 'used')
+  const reset = get('reset', 'both')
 
   return {
     choice: typeof choice === 'string' ? choice : null,
     mode: mode === 'left' ? 'left' : 'used',
+    reset: RESET_FORMS.some(form => form.id === reset) ? reset : 'both',
     demo: get('demo', false) === true
   }
 }
@@ -292,7 +334,7 @@ export function itemView(usage, settings, currentProvider, now) {
     const w = pickWindow(usage.providers, settings.choice, currentProvider)
 
     if (w) {
-      return { label: w.providerName, detail: barText(w, settings.mode), title: tooltipText(w, settings.mode, now) }
+      return { label: w.providerName, detail: barText(w, settings.mode), title: tooltipText(w, settings.mode, now, settings.reset) }
     }
   }
 
@@ -359,6 +401,11 @@ const MODES = [
   { id: 'used', label: 'Used' },
   { id: 'left', label: 'Left' }
 ]
+const RESET_FORMS = [
+  { id: 'time', label: 'Time' },
+  { id: 'relative', label: 'Relative' },
+  { id: 'both', label: 'Both' }
+]
 
 function WindowRow({ row }) {
   const amount = row.resetText ? `${row.percentText} · ${row.resetText}` : row.percentText
@@ -385,7 +432,17 @@ function WindowRow({ row }) {
   })
 }
 
-function Settings({ settings, onChoice, onMode }) {
+function SettingRow({ label, options, value, onChange }) {
+  return jsxs('div', {
+    className: 'flex items-center justify-between gap-2',
+    children: [
+      jsx('span', { className: `whitespace-nowrap ${SMALL} text-muted-foreground`, children: label }),
+      jsx(SegmentedControl, { options, value, onChange })
+    ]
+  })
+}
+
+function Settings({ settings, onChoice, onMode, onReset }) {
   const picker = settings.windows.length > 1 ? settings.windows : []
 
   return jsxs('div', {
@@ -410,13 +467,8 @@ function Settings({ settings, onChoice, onMode }) {
           w.id
         )
       ),
-      jsxs('div', {
-        className: 'flex items-center justify-between gap-2',
-        children: [
-          jsx('span', { className: `whitespace-nowrap ${SMALL} text-muted-foreground`, children: 'Percent' }),
-          jsx(SegmentedControl, { options: MODES, value: settings.mode, onChange: onMode })
-        ]
-      })
+      jsx(SettingRow, { label: 'Percent', options: MODES, value: settings.mode, onChange: onMode }),
+      jsx(SettingRow, { label: 'Reset time', options: RESET_FORMS, value: settings.reset, onChange: onReset })
     ]
   })
 }
@@ -429,7 +481,7 @@ function UsagePanel({ store, onOpenChange }) {
   }, [onOpenChange])
 
   const { usage, settings, message, now } = useSyncExternalStore(store.subscribe, store.get)
-  const model = panelModel(usage.status === 'ok' ? usage.providers : [], settings.choice, settings.mode, now)
+  const model = panelModel(usage.status === 'ok' ? usage.providers : [], settings.choice, settings.mode, now, settings.reset)
 
   const sections = model.sections.map(section =>
     jsxs(
@@ -451,7 +503,7 @@ function UsagePanel({ store, onOpenChange }) {
     children: [
       sections.length ? null : jsx('p', { className: `whitespace-nowrap ${SMALL} text-muted-foreground`, children: message }),
       ...sections,
-      jsx(Settings, { settings: model.settings, onChoice: store.setChoice, onMode: store.setMode })
+      jsx(Settings, { settings: model.settings, onChoice: store.setChoice, onMode: store.setMode, onReset: store.setReset })
     ]
   })
 }
@@ -500,7 +552,8 @@ export default {
       },
       get: () => snapshot,
       setChoice: id => saveSetting('window', id),
-      setMode: mode => saveSetting('mode', mode === 'left' ? 'left' : 'used')
+      setMode: mode => saveSetting('mode', mode === 'left' ? 'left' : 'used'),
+      setReset: reset => saveSetting('reset', reset)
     }
 
     const setMenuOpen = open => {

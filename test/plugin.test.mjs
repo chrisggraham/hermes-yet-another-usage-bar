@@ -35,7 +35,7 @@ const testable = SOURCE
   .replace(/^import \{([^}]*)\} from 'react'$/m, 'const {$1} = globalThis.__yaubTest')
   .replace(/^import \{([^}]*)\} from 'react\/jsx-runtime'$/m, 'const {$1} = globalThis.__yaubTest')
 const mod = await import('data:text/javascript,' + encodeURIComponent(testable))
-const { normalizeUsage, pickWindow, barText, tooltipText, panelModel } = mod
+const { normalizeUsage, pickWindow, barText, tooltipText, panelModel, resetText, readSettings } = mod
 const plugin = mod.default
 
 const flush = () => new Promise(resolve => setImmediate(resolve))
@@ -451,17 +451,113 @@ test('left mode text', () => {
 const claudeWindows = () => normalizeUsage({ providers: [claudeRow()] }).providers[0].windows
 
 test('tooltip text used mode', () => {
-  assert.equal(tooltipText(claudeWindows()[0], 'used', now), 'Claude · 5-hour window · 32% used · resets 5:50 PM')
+  assert.equal(tooltipText(claudeWindows()[0], 'used', now, 'time'), 'Claude · 5-hour window · 32% used · resets 5:50 PM')
 })
 
 test('tooltip text left mode', () => {
-  assert.equal(tooltipText(claudeWindows()[0], 'left', now), 'Claude · 5-hour window · 68% left · resets 5:50 PM')
+  assert.equal(tooltipText(claudeWindows()[0], 'left', now, 'time'), 'Claude · 5-hour window · 68% left · resets 5:50 PM')
 })
 
 test('tooltip weekday when over 24h', () => {
-  assert.equal(tooltipText(claudeWindows()[1], 'used', now), 'Claude · Weekly window · 10% used · resets Fri 10:00 AM')
+  assert.equal(tooltipText(claudeWindows()[1], 'used', now, 'time'), 'Claude · Weekly window · 10% used · resets Fri 10:00 AM')
+})
+
+// ---------- reset time setting (issue #7) ----------
+
+const minutes = n => now + n * 60_000
+const hours = n => minutes(n * 60)
+const resetControl = panel => [...walk(panel)].find(n => n.type === 'SegmentedControl' && n.props.options.some(o => o.id === 'relative'))
+
+test('reset time: time form', () => {
+  assert.equal(resetText(minutes(30), now, 'time'), 'resets 3:30 PM')
+})
+
+test('reset time: relative form', () => {
+  assert.equal(resetText(minutes(30), now, 'relative'), 'resets in 30 min')
+})
+
+test('reset time: both form', () => {
+  assert.equal(resetText(minutes(30), now, 'both'), 'resets 3:30 PM (in 30 min)')
+  assert.equal(tooltipText(claudeWindows()[0], 'used', now, 'both'), 'Claude · 5-hour window · 32% used · resets 5:50 PM (in 2 hr 50 min)')
+})
+
+test('reset time: both is the default', () => {
+  assert.equal(tooltipText(claudeWindows()[0], 'used', now), 'Claude · 5-hour window · 32% used · resets 5:50 PM (in 2 hr 50 min)')
+  assert.equal(readSettings({ get: (key, fallback) => fallback }).reset, 'both')
+})
+
+test('relative rounding: minutes', () => {
+  assert.equal(resetText(minutes(45), now, 'relative'), 'resets in 45 min')
+  assert.equal(resetText(minutes(45) + 59_000, now, 'relative'), 'resets in 45 min')
+  assert.equal(resetText(minutes(1), now, 'relative'), 'resets in 1 min')
+})
+
+test('relative rounding: under a minute', () => {
+  assert.equal(resetText(now + 59_000, now, 'relative'), 'resets in <1 min')
+  assert.equal(resetText(now, now, 'relative'), 'resets in <1 min')
+})
+
+test('relative rounding: hours and minutes', () => {
+  assert.equal(resetText(minutes(130), now, 'relative'), 'resets in 2 hr 10 min')
+  assert.equal(resetText(hours(2), now, 'relative'), 'resets in 2 hr')
+  assert.equal(resetText(hours(24), now, 'relative'), 'resets in 24 hr')
+})
+
+test('relative rounding: days', () => {
+  assert.equal(resetText(hours(25), now, 'relative'), 'resets in 1 day')
+  assert.equal(resetText(hours(80), now, 'relative'), 'resets in 3 days')
+  assert.equal(resetText(hours(91), now, 'relative'), 'resets in 4 days')
+})
+
+test('reset time: weekday kept in the clock form over a day out', () => {
+  // Thu 2:30 PM in New York, 71.5 hours after Mon 3:00 PM.
+  const thursday = at('2026-12-17T19:30:00Z')
+  assert.equal(resetText(thursday, now, 'both'), 'resets Thu 2:30 PM (in 3 days)')
+  assert.equal(resetText(thursday, now, 'time'), 'resets Thu 2:30 PM')
+  assert.equal(resetText(thursday, now, 'relative'), 'resets in 3 days')
+})
+
+test('reset time: missing reset time in every form', () => {
   const noReset = { ...claudeWindows()[0], resetsAt: null }
-  assert.equal(tooltipText(noReset, 'used', now), 'Claude · 5-hour window · 32% used')
+  const providers = [{ slug: 'p', shortName: 'Claude', windows: [noReset] }]
+  for (const reset of ['time', 'relative', 'both']) {
+    assert.equal(tooltipText(noReset, 'used', now, reset), 'Claude · 5-hour window · 32% used')
+    assert.equal(panelModel(providers, null, 'used', now, reset).sections[0].rows[0].resetText, '')
+  }
+})
+
+test('reset time: setting saved and read back', async () => {
+  const { ctx, item, unmount, panel } = await openPanel()
+  assert.match(textOf(panel()), /32% used · resets 5:50 PM \(in 2 hr 50 min\)/)
+  assert.equal(resetControl(panel()).props.value, 'both')
+  assert.deepEqual(resetControl(panel()).props.options.map(o => o.label), ['Time', 'Relative', 'Both'])
+
+  resetControl(panel()).props.onChange('relative')
+  assert.equal(ctx.storage.get('reset'), 'relative')
+  assert.equal(readSettings(ctx.storage).reset, 'relative')
+  assert.equal(resetControl(panel()).props.value, 'relative')
+  assert.match(textOf(panel()), /32% used · resets in 2 hr 50 min/)
+
+  // The tooltip follows once the menu closes.
+  unmount()
+  item.data.onMenuOpenChange(false)
+  assert.equal(ctx.live()[0].data.title, 'Claude · 5-hour window · 32% used · resets in 2 hr 50 min')
+
+  // A new load reads the saved choice; an unknown value reads as the default.
+  assert.equal(readSettings(fakeCtx({ reset: 'time' }).storage).reset, 'time')
+  assert.equal(readSettings(fakeCtx({ reset: 'sideways' }).storage).reset, 'both')
+})
+
+test('relative time stays current on the 60 s refresh', async () => {
+  sdk.reply = { provider: 'claude-subscription-directsdk', providers: [claudeRow()] }
+  const ctx = fakeCtx()
+  plugin.register(ctx)
+  await ctx.tick()
+  assert.match(ctx.live()[0].data.title, /\(in 2 hr 50 min\)$/)
+  mock.timers.setTime(now + 60_000)
+  await ctx.tick(60_000)
+  assert.match(ctx.live()[0].data.title, /\(in 2 hr 49 min\)$/)
+  assert.equal(ctx.live().length, 1)
 })
 
 // ---------- registration ----------
@@ -615,15 +711,16 @@ test('panel model lists every provider and window', () => {
   assert.deepEqual(model.sections.map(s => s.shortName), ['Claude', 'OpenAI Codex'])
   assert.deepEqual(model.sections[0].rows.map(r => r.label), ['5-hour', 'Weekly', 'Fable weekly'])
   assert.deepEqual(model.sections[0].rows[0], {
-    id: providers[0].windows[0].id, label: '5-hour', barPercent: 32, percentText: '32% used', resetText: 'resets 5:50 PM'
+    id: providers[0].windows[0].id, label: '5-hour', barPercent: 32, percentText: '32% used', resetText: 'resets 5:50 PM (in 2 hr 50 min)'
   })
-  assert.equal(model.sections[0].rows[1].resetText, 'resets Fri 10:00 AM')
+  assert.equal(model.sections[0].rows[1].resetText, 'resets Fri 10:00 AM (in 4 days)')
   assert.equal(model.sections[1].rows[0].resetText, '')
   assert.deepEqual(model.settings.windows.map(w => w.label), [
     'Most used', 'Claude 5-hour', 'Claude Weekly', 'Claude Fable weekly', 'OpenAI Codex 5-hour'
   ])
   assert.equal(model.settings.choice, providers[0].windows[0].id)
   assert.equal(model.settings.mode, 'used')
+  assert.equal(model.settings.reset, 'both')
 
   const left = panelModel(providers, 'auto', 'left', now)
   assert.equal(left.sections[0].rows[0].barPercent, 68)
@@ -663,12 +760,12 @@ test('toggle persists', async () => {
   assert.match(text(panel()), /Claude\|5-hour\|32% used · resets 5:50 PM/)
   assert.match(text(panel()), /OpenAI Codex\|5-hour\|50% used/)
 
-  const toggle = [...walk(panel())].find(n => n.type === 'SegmentedControl')
-  assert.equal(toggle.props.value, 'used')
-  toggle.props.onChange('left')
+  const percentControl = () => [...walk(panel())].find(n => n.type === 'SegmentedControl' && n.props.options.some(o => o.id === 'left'))
+  assert.equal(percentControl().props.value, 'used')
+  percentControl().props.onChange('left')
   assert.equal(ctx.storage.get('mode'), 'left')
   assert.match(text(panel()), /68% left/)
-  assert.equal([...walk(panel())].find(n => n.type === 'SegmentedControl').props.value, 'left')
+  assert.equal(percentControl().props.value, 'left')
 
   // Picking a window: the menu item prevents Radix's close, and the choice is saved.
   const weekly = [...walk(panel())].find(n => n.type === 'DropdownMenuItem' && textOf(n) === 'Claude Weekly')
